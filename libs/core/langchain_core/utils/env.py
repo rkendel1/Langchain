@@ -45,10 +45,10 @@ def get_from_dict_or_env(
     """
     if isinstance(key, (list, tuple)):
         for k in key:
-            if value := data.get(k):
-                return value
+            if k in data and data[k] is not None:
+                return data[k]
 
-    if isinstance(key, str) and key in data and data[key]:
+    if isinstance(key, str) and key in data and data[key] is not None:
         return data[key]
 
     key_for_err = key[0] if isinstance(key, (list, tuple)) else key
