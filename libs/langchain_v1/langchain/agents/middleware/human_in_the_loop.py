@@ -1,8 +1,9 @@
 """Human in the loop middleware."""
 
+import json
 from typing import Any, Literal, Protocol
 
-from langchain_core.messages import AIMessage, ToolCall, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolCall, ToolMessage
 from langgraph.runtime import Runtime
 from langgraph.types import interrupt
 from typing_extensions import NotRequired, TypedDict
@@ -236,7 +237,7 @@ class HumanInTheLoopMiddleware(AgentMiddleware):
         decision: Decision,
         tool_call: ToolCall,
         config: InterruptOnConfig,
-    ) -> tuple[ToolCall | None, ToolMessage | None]:
+    ) -> tuple[ToolCall | None, ToolMessage | HumanMessage | None]:
         """Process a single decision and return the revised tool call and optional tool message."""
         allowed_decisions = config["allowed_decisions"]
 
@@ -244,15 +245,24 @@ class HumanInTheLoopMiddleware(AgentMiddleware):
             return tool_call, None
         if decision["type"] == "edit" and "edit" in allowed_decisions:
             edited_action = decision["edited_action"]
-            return (
-                ToolCall(
-                    type="tool_call",
-                    name=edited_action["name"],
-                    args=edited_action["args"],
-                    id=tool_call["id"],
-                ),
-                None,
+            edited_tool_call = ToolCall(
+                type="tool_call",
+                name=edited_action["name"],
+                args=edited_action["args"],
+                id=tool_call["id"],
             )
+            # Create a HumanMessage to inform the AI that the tool call was edited
+            # We use HumanMessage instead of ToolMessage to avoid interfering with
+            # the actual tool execution (ToolMessage with same tool_call_id could
+            # prevent the tool from being executed)
+            edit_context_message = HumanMessage(
+                content=(
+                    f"[System Note] The user edited the proposed tool call '{tool_call['name']}'. "
+                    f"The tool will execute with these modified arguments: "
+                    f"{json.dumps(edited_action['args'], indent=2)}"
+                ),
+            )
+            return edited_tool_call, edit_context_message
         if decision["type"] == "reject" and "reject" in allowed_decisions:
             # Create a tool message with the human's text response
             content = decision.get("message") or (
@@ -298,7 +308,7 @@ class HumanInTheLoopMiddleware(AgentMiddleware):
 
         # Process all tool calls that require interrupts
         revised_tool_calls: list[ToolCall] = auto_approved_tool_calls.copy()
-        artificial_tool_messages: list[ToolMessage] = []
+        artificial_tool_messages: list[ToolMessage | HumanMessage] = []
 
         # Create action requests and review configs for all tools that need approval
         action_requests: list[ActionRequest] = []
@@ -345,7 +355,25 @@ class HumanInTheLoopMiddleware(AgentMiddleware):
             if tool_message:
                 artificial_tool_messages.append(tool_message)
 
-        # Update the AI message to only include approved tool calls
-        last_ai_msg.tool_calls = revised_tool_calls
+        # Create a new AIMessage with updated tool calls instead of mutating the original
+        # This ensures LangGraph's state management properly persists the changes
+        # (fixes Issues #33787 and #33784 where edits weren't persisted correctly)
+        #
+        # CRITICAL: We must ensure last_ai_msg has an ID for the add_messages reducer
+        # to properly replace it (not append a duplicate). If no ID exists, generate one.
+        if last_ai_msg.id is None:
+            import uuid
 
-        return {"messages": [last_ai_msg, *artificial_tool_messages]}
+            last_ai_msg.id = str(uuid.uuid4())
+
+        updated_ai_msg = AIMessage(
+            content=last_ai_msg.content,
+            tool_calls=revised_tool_calls,
+            id=last_ai_msg.id,  # Same ID ensures replacement, not appending
+            name=last_ai_msg.name,
+            additional_kwargs=last_ai_msg.additional_kwargs,
+            response_metadata=last_ai_msg.response_metadata,
+            usage_metadata=last_ai_msg.usage_metadata,
+        )
+
+        return {"messages": [updated_ai_msg, *artificial_tool_messages]}
